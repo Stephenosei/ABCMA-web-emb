@@ -303,28 +303,63 @@ export const HomepageNavigationManager: React.FC<HomepageNavigationManagerProps>
   };
 
   const handleMoveNav = async (index: number, dir: -1 | 1) => {
-    if (!supabase || !canPublishOrDelete) return;
+    if (!supabase || !canPublishOrDelete || !adminProfile) return;
     const swapIdx = index + dir;
     if (swapIdx < 0 || swapIdx >= navItems.length) return;
 
     const a = navItems[index];
     const b = navItems[swapIdx];
 
-    await Promise.all([
+    const [resA, resB] = await Promise.all([
       supabase.from('navigation_items').update({ sort_order: b.sort_order }).eq('id', a.id),
       supabase.from('navigation_items').update({ sort_order: a.sort_order }).eq('id', b.id),
     ]);
+
+    if (resA.error || resB.error) {
+      notify(toSafeErrorMessage(resA.error || resB.error, 'Failed to reorder navigation items.'), 'error');
+      return;
+    }
+
+    await logAdminActivity({
+      adminId: adminProfile.id,
+      adminEmail: adminProfile.email,
+      adminName: adminProfile.full_name,
+      action: 'REORDER_NAVIGATION_ITEM',
+      entityType: 'navigation_items',
+      entityId: a.id,
+      entityLabel: `Moved "${a.label}" (${dir < 0 ? 'up' : 'down'})`,
+      previousValues: { sort_order: a.sort_order },
+      updatedValues: { sort_order: b.sort_order },
+    });
 
     await loadNavigation();
     await refreshPublicContent();
   };
 
   const handleToggleNavVisible = async (item: CmsNavigationItem) => {
-    if (!supabase || !canPublishOrDelete) return;
-    await supabase
+    if (!supabase || !canPublishOrDelete || !adminProfile) return;
+    const nextVisible = !item.is_visible;
+    const { error } = await supabase
       .from('navigation_items')
-      .update({ is_visible: !item.is_visible })
+      .update({ is_visible: nextVisible })
       .eq('id', item.id);
+    if (error) {
+      notify(toSafeErrorMessage(error, 'Failed to update navigation visibility.'), 'error');
+      return;
+    }
+
+    await logAdminActivity({
+      adminId: adminProfile.id,
+      adminEmail: adminProfile.email,
+      adminName: adminProfile.full_name,
+      action: 'TOGGLE_NAVIGATION_VISIBILITY',
+      entityType: 'navigation_items',
+      entityId: item.id,
+      entityLabel: `${item.label} (${nextVisible ? 'visible' : 'hidden'})`,
+      previousValues: { is_visible: item.is_visible },
+      updatedValues: { is_visible: nextVisible },
+    });
+
     await loadNavigation();
     await refreshPublicContent();
   };

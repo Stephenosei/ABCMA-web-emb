@@ -715,7 +715,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             .eq('id', profileSnapshot.id);
 
           const serverRes = await recordServerLoginAttempt(cleanEmail, true);
-          if (!serverRes) {
+          if (!serverRes.ok) {
             await logAdminActivity({
               adminId: profileSnapshot.id,
               adminEmail: profileSnapshot.email,

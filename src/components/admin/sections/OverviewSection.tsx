@@ -12,7 +12,7 @@ import {
   Activity,
   HardHat,
 } from 'lucide-react';
-import { supabase } from '../../../lib/supabase';
+import { supabase, ACTIVITY_LOGGED_EVENT } from '../../../lib/supabase';
 import { AdminSectionId, CmsActivityLog, CmsAnnouncement } from '../../../types/cms';
 import { useAuth } from '../../../context/AuthContext';
 
@@ -105,6 +105,17 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({ onNavigateSect
 
   useEffect(() => {
     loadDashboard();
+
+    const handleRefresh = () => {
+      void loadDashboard();
+    };
+    window.addEventListener(ACTIVITY_LOGGED_EVENT, handleRefresh);
+    window.addEventListener('focus', handleRefresh);
+
+    return () => {
+      window.removeEventListener(ACTIVITY_LOGGED_EVENT, handleRefresh);
+      window.removeEventListener('focus', handleRefresh);
+    };
   }, [loadDashboard]);
 
   const kpiCards = [

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { ShieldCheck, ScrollText, UserPlus, Search, Lock, Trash2 } from 'lucide-react';
-import { supabase, logAdminActivity } from '../../../lib/supabase';
+import { ShieldCheck, ScrollText, UserPlus, Search, Lock, Trash2, RefreshCw } from 'lucide-react';
+import { supabase, logAdminActivity, ACTIVITY_LOGGED_EVENT } from '../../../lib/supabase';
 import { AdminProfile, AdminRole, CmsActivityLog } from '../../../types/cms';
 import { useAuth } from '../../../context/AuthContext';
 import { ReauthModal } from '../ReauthModal';
@@ -122,8 +122,30 @@ export const AdminsAndLogsManager: React.FC<AdminsAndLogsManagerProps> = ({ mode
       setLoadingLogs(false);
       return;
     }
-    if (mode === 'admins') loadAdmins();
-    else loadLogs();
+    if (mode === 'admins') {
+      loadAdmins();
+      return;
+    }
+
+    loadLogs();
+
+    const handleRefresh = () => {
+      void loadLogs();
+    };
+    window.addEventListener(ACTIVITY_LOGGED_EVENT, handleRefresh);
+    window.addEventListener('focus', handleRefresh);
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadLogs();
+      }
+    }, 30000);
+
+    return () => {
+      window.removeEventListener(ACTIVITY_LOGGED_EVENT, handleRefresh);
+      window.removeEventListener('focus', handleRefresh);
+      window.clearInterval(intervalId);
+    };
   }, [mode, isSuperAdmin, loadAdmins, loadLogs]);
 
   if (!isSuperAdmin) {
@@ -133,7 +155,7 @@ export const AdminsAndLogsManager: React.FC<AdminsAndLogsManagerProps> = ({ mode
         <div className="space-y-1">
           <div className="font-bold text-sm">Super Administrator Privileges Required</div>
           <p className="leading-relaxed">
-            Administrator account management and security audit trails are strictly restricted to active Super Administrators with verified Multi-Factor Authentication.
+            Administrator account management and security audit trails are strictly restricted to active Super Administrators.
           </p>
         </div>
       </div>
@@ -627,6 +649,15 @@ export const AdminsAndLogsManager: React.FC<AdminsAndLogsManagerProps> = ({ mode
             <option value="failure">Failures Only</option>
             <option value="blocked">Blocked / Lockouts</option>
           </select>
+          <button
+            type="button"
+            onClick={() => void loadLogs()}
+            disabled={loadingLogs}
+            className="px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white hover:bg-slate-50 text-slate-700 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingLogs ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
           <span className="text-xs font-mono tabular-nums text-slate-500">
             {filteredLogs.length} event(s)
           </span>

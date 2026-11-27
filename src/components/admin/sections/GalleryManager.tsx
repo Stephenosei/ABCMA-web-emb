@@ -145,14 +145,26 @@ export const GalleryManager: React.FC<GalleryManagerProps> = ({ notify }) => {
 
   const handleToggleFeatured = async (img: CmsGalleryImage) => {
     if (!supabase || !adminProfile) return;
+    const nextFeatured = !img.is_featured;
     const { error } = await supabase
       .from('gallery_images')
-      .update({ is_featured: !img.is_featured })
+      .update({ is_featured: nextFeatured })
       .eq('id', img.id);
     if (error) {
       notify(error.message, 'error');
       return;
     }
+    await logAdminActivity({
+      adminId: adminProfile.id,
+      adminEmail: adminProfile.email,
+      adminName: adminProfile.full_name,
+      action: nextFeatured ? 'FEATURE_GALLERY_IMAGE' : 'UNFEATURE_GALLERY_IMAGE',
+      entityType: 'gallery_images',
+      entityId: img.id,
+      entityLabel: img.title || 'Gallery photograph',
+      previousValues: { is_featured: img.is_featured },
+      updatedValues: { is_featured: nextFeatured },
+    });
     notify(img.is_featured ? 'Removed from featured gallery.' : 'Marked as featured image.');
     await loadGallery();
     await refreshPublicContent();

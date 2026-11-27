@@ -333,6 +333,16 @@ export async function deleteMediaFile(asset: CmsMediaAsset): Promise<void> {
   }
 }
 
+export const ACTIVITY_LOGGED_EVENT = 'abcma:activity-logged';
+
+let activityLogsExtendedSupported: boolean | null = null;
+
+function notifyActivityLogged(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(ACTIVITY_LOGGED_EVENT));
+  }
+}
+
 export async function logAdminActivity(params: {
   adminId?: string | null;
   adminEmail: string;
@@ -345,11 +355,21 @@ export async function logAdminActivity(params: {
   metadata?: Record<string, unknown> | null;
   previousValues?: Record<string, unknown> | null;
   updatedValues?: Record<string, unknown> | null;
-}): Promise<void> {
-  if (!supabase) return;
+}): Promise<boolean> {
+  if (!supabase) return false;
+
+  let resolvedAdminId = params.adminId || null;
+  if (!resolvedAdminId) {
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      resolvedAdminId = sessionData.session?.user?.id || null;
+    } catch {
+      resolvedAdminId = null;
+    }
+  }
 
   const basePayload = {
-    admin_id: params.adminId || null,
+    admin_id: resolvedAdminId,
     admin_email: params.adminEmail,
     admin_name: params.adminName,
     action: params.action,
@@ -363,14 +383,81 @@ export async function logAdminActivity(params: {
   const extendedPayload = {
     ...basePayload,
     outcome: params.outcome ?? 'success',
-    metadata: scrubSensitiveFields(params.metadata),
+    metadata: scrubSensitiveFields({
+      source: 'client_cms',
+      ...(params.metadata || {}),
+    }),
   };
 
-  const { error } = await supabase.from('activity_logs').insert(extendedPayload);
-  if (error) {
-    // Graceful fallback if migration 004 columns (outcome, metadata) are not yet applied
-    await supabase.from('activity_logs').insert(basePayload);
+  if (activityLogsExtendedSupported !== false) {
+    const { error } = await supabase.from('activity_logs').insert(extendedPayload);
+    if (!error) {
+      activityLogsExtendedSupported = true;
+      notifyActivityLogged();
+      return true;
+    }
+
+    const msg = `${error.message || ''} ${error.details || ''}`.toLowerCase();
+    const isMissingExtendedColumn =
+      error.code === '42703' ||
+      error.code === 'PGRST204' ||
+      msg.includes('outcome') ||
+      msg.includes('metadata') ||
+      msg.includes('column');
+
+    if (isMissingExtendedColumn) {
+      activityLogsExtendedSupported = false;
+    } else {
+      // Fallback to SECURITY DEFINER RPC in case direct insert policy rejected
+      const rpcLogged = await recordSecurityEvent({
+        action: params.action,
+        entityType: params.entityType,
+        entityId: params.entityId,
+        entityLabel: params.entityLabel,
+        outcome: params.outcome ?? 'success',
+        metadata: {
+          source: 'client_cms',
+          ...(params.metadata || {}),
+          previous_values: basePayload.previous_values,
+          updated_values: basePayload.updated_values,
+        },
+      });
+      if (rpcLogged) {
+        notifyActivityLogged();
+        return true;
+      }
+      console.warn('[ABCMA Audit] Unable to insert activity log:', error.code || 'unknown_error');
+      return false;
+    }
   }
+
+  // Fallback for schemas without outcome/metadata columns (migration 001 before 004/006)
+  const { error: baseError } = await supabase.from('activity_logs').insert(basePayload);
+  if (!baseError) {
+    notifyActivityLogged();
+    return true;
+  }
+
+  const rpcLogged = await recordSecurityEvent({
+    action: params.action,
+    entityType: params.entityType,
+    entityId: params.entityId,
+    entityLabel: params.entityLabel,
+    outcome: params.outcome ?? 'success',
+    metadata: {
+      source: 'client_cms',
+      ...(params.metadata || {}),
+      previous_values: basePayload.previous_values,
+      updated_values: basePayload.updated_values,
+    },
+  });
+  if (rpcLogged) {
+    notifyActivityLogged();
+    return true;
+  }
+
+  console.warn('[ABCMA Audit] Unable to record activity log:', baseError.code || 'unknown_error');
+  return false;
 }
 
 export async function checkServerLoginRateLimit(
@@ -405,9 +492,9 @@ export async function recordServerLoginAttempt(
   email: string,
   success: boolean,
   reason?: string
-): Promise<{ blocked: boolean; retryAfterSeconds: number; failedAttempts: number }> {
+): Promise<{ ok: boolean; blocked: boolean; retryAfterSeconds: number; failedAttempts: number }> {
   if (!supabase || !email.trim()) {
-    return { blocked: false, retryAfterSeconds: 0, failedAttempts: 0 };
+    return { ok: false, blocked: false, retryAfterSeconds: 0, failedAttempts: 0 };
   }
   try {
     const { data, error } = await supabase.rpc('record_login_attempt', {
@@ -416,7 +503,7 @@ export async function recordServerLoginAttempt(
       p_reason: reason || null,
     });
     if (error || !data) {
-      return { blocked: false, retryAfterSeconds: 0, failedAttempts: 0 };
+      return { ok: false, blocked: false, retryAfterSeconds: 0, failedAttempts: 0 };
     }
     const res = data as {
       blocked?: boolean;
@@ -424,12 +511,13 @@ export async function recordServerLoginAttempt(
       failed_attempts?: number;
     };
     return {
+      ok: true,
       blocked: Boolean(res.blocked),
       retryAfterSeconds: Number(res.retry_after_seconds || 0),
       failedAttempts: Number(res.failed_attempts || 0),
     };
   } catch {
-    return { blocked: false, retryAfterSeconds: 0, failedAttempts: 0 };
+    return { ok: false, blocked: false, retryAfterSeconds: 0, failedAttempts: 0 };
   }
 }
 
@@ -440,8 +528,8 @@ export async function recordSecurityEvent(params: {
   entityLabel: string;
   outcome?: 'success' | 'failure' | 'blocked';
   metadata?: Record<string, unknown> | null;
-}): Promise<void> {
-  if (!supabase) return;
+}): Promise<boolean> {
+  if (!supabase) return false;
   try {
     const { error } = await supabase.rpc('record_security_event', {
       p_action: params.action,
@@ -451,9 +539,13 @@ export async function recordSecurityEvent(params: {
       p_outcome: params.outcome || 'success',
       p_metadata: scrubSensitiveFields(params.metadata),
     });
-    if (!error) return;
+    if (!error) {
+      notifyActivityLogged();
+      return true;
+    }
+    return false;
   } catch {
-    // Fallback to direct audit insert below
+    return false;
   }
 }
 

@@ -4,6 +4,7 @@ import {
   supabase,
   uploadMediaFile,
   formatFileSize,
+  logAdminActivity,
 } from '../../lib/supabase';
 import { CmsMediaAsset } from '../../types/cms';
 import { useAuth } from '../../context/AuthContext';
@@ -68,6 +69,17 @@ export const MediaPickerModal: React.FC<MediaPickerModalProps> = ({
         uploadedBy: adminProfile?.id || null,
         kind: acceptKind,
       });
+      if (adminProfile) {
+        await logAdminActivity({
+          adminId: adminProfile.id,
+          adminEmail: adminProfile.email,
+          adminName: adminProfile.full_name,
+          action: 'UPLOAD_MEDIA_ASSET',
+          entityType: 'media_library',
+          entityId: created.id,
+          entityLabel: created.file_name,
+        });
+      }
       setAssets((prev) => [created, ...prev]);
       onSelect(created);
     } catch (err) {
