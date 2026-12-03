@@ -324,9 +324,27 @@ export interface CmsActivityLog {
   created_at: string;
 }
 
+export type EnquiryStatus =
+  | 'Received'
+  | 'Under Review'
+  | 'In Progress'
+  | 'Awaiting Response'
+  | 'Resolved'
+  | 'Closed';
+
+export const ENQUIRY_STATUSES: readonly EnquiryStatus[] = [
+  'Received',
+  'Under Review',
+  'In Progress',
+  'Awaiting Response',
+  'Resolved',
+  'Closed',
+];
+
 export interface CmsContactMessage {
   id: string;
   ticket_reference: string;
+  tracking_id: string;
   full_name: string;
   phone_number: string;
   normalized_phone: string | null;
@@ -334,7 +352,10 @@ export interface CmsContactMessage {
   recipient_unit: string;
   subject: string;
   message: string;
-  inquiry_status: 'new' | 'in_review' | 'resolved' | 'archived';
+  inquiry_status: EnquiryStatus;
+  last_public_update?: string | null;
+  last_public_update_at?: string | null;
+  status_updated_at?: string | null;
   sms_status: 'pending' | 'processing' | 'sent' | 'failed';
   sms_sent_at: string | null;
   sms_error: string | null;
@@ -342,6 +363,66 @@ export interface CmsContactMessage {
   sms_attempts: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface CmsEnquiryPublicUpdate {
+  id: string;
+  enquiry_id: string;
+  status_at_update: EnquiryStatus;
+  message: string;
+  created_by: string | null;
+  created_by_name: string;
+  created_at: string;
+}
+
+export interface CmsEnquiryInternalNote {
+  id: string;
+  enquiry_id: string;
+  note: string;
+  created_by: string | null;
+  created_by_name: string;
+  created_at: string;
+}
+
+export interface CmsEnquirySmsLog {
+  id: string;
+  enquiry_id: string;
+  update_id: string | null;
+  notification_type: 'acknowledgement' | 'status_update' | 'retry';
+  idempotency_key: string;
+  recipient_phone: string;
+  message_body: string;
+  status: 'pending' | 'processing' | 'sent' | 'failed';
+  provider_id: string | null;
+  error_message: string | null;
+  triggered_by: string | null;
+  attempts: number;
+  sent_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicTrackedEnquiryResult {
+  found: boolean;
+  rate_limited?: boolean;
+  retry_after_seconds?: number;
+  error_code?: string;
+  message?: string;
+  tracking_id?: string;
+  inquiry_status?: EnquiryStatus;
+  subject?: string;
+  recipient_unit?: string;
+  masked_phone?: string;
+  submitted_at?: string;
+  status_updated_at?: string;
+  latest_public_update?: string;
+  latest_public_update_at?: string;
+  updates?: Array<{
+    id: string;
+    status_at_update: EnquiryStatus;
+    message: string;
+    created_at: string;
+  }>;
 }
 
 export type AdminSectionId =

@@ -3,7 +3,8 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
 
 const MNOTIFY_QUICK_SMS_ENDPOINT = 'https://api.mnotify.com/api/sms/quick';
 const SENDER_ID = 'ABCMA';
-const MAX_RECORD_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_RECORD_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours for public initial ack
+const DEFAULT_PORTAL_ORIGIN = 'https://abcma.gov.gh';
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -42,7 +43,6 @@ function isAllowedOrigin(origin: string | null): boolean {
 
     if (parsed.protocol !== 'https:') return false;
 
-    // Allow official Vercel deployments, regional Google Cloud Run AI Studio previews, and ABCMA domains
     if (host.endsWith('.vercel.app')) return true;
     if (/^ais-(dev|pre)-[a-z0-9-]+(?:\.[a-z0-9-]+)*\.run\.app$/i.test(host)) return true;
     if (host === 'abcma.gov.gh' || host.endsWith('.abcma.gov.gh')) return true;
@@ -51,6 +51,31 @@ function isAllowedOrigin(origin: string | null): boolean {
   }
 
   return false;
+}
+
+function resolveSafeTrackUrl(rawWebsiteUrl: unknown, reqOrigin: string | null): string {
+  const configuredSiteUrl = (Deno.env.get('PUBLIC_WEBSITE_URL') || '').trim();
+  const candidates = [
+    typeof rawWebsiteUrl === 'string' ? rawWebsiteUrl.trim() : '',
+    reqOrigin || '',
+    configuredSiteUrl,
+    DEFAULT_PORTAL_ORIGIN,
+  ];
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const parsed = new URL(candidate);
+      const baseOrigin = normalizeOrigin(parsed.origin);
+      if (isAllowedOrigin(baseOrigin)) {
+        return `${baseOrigin}/track`;
+      }
+    } catch {
+      // Ignore malformed candidate
+    }
+  }
+
+  return `${DEFAULT_PORTAL_ORIGIN}/track`;
 }
 
 function buildCorsHeaders(origin: string | null): Record<string, string> {
@@ -109,7 +134,6 @@ function normalizeGhanaPhoneForMnotify(rawPhone: string): {
     };
   }
 
-  // Supported Ghanaian mobile operator prefixes (MTN, Telecel, AT, Glo, Expresso)
   if (!/^(2[0345678]|5[0345679])\d{7}$/.test(localNineDigits)) {
     return {
       valid: false,
@@ -124,13 +148,13 @@ function normalizeGhanaPhoneForMnotify(rawPhone: string): {
   };
 }
 
-function sanitizeVisitorName(rawName: string): string {
-  const clean = (rawName || '')
+function sanitizeSmsSnippet(rawText: string, maxLen = 220): string {
+  return (rawText || '')
     .replace(/[\u0000-\u001F\u007F]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 60);
-  return clean;
+    .replace(/\.+$/, '')
+    .slice(0, maxLen);
 }
 
 function maskPhone(phone: string): string {
@@ -166,22 +190,199 @@ function getClientIp(req: Request): string {
   );
 }
 
+function buildAcknowledgementSms(trackingId: string, websiteUrl: string): string {
+  return `ABCMA: Your official enquiry has been successfully received. Your Tracking ID is ${trackingId}. Keep this ID safe to check your enquiry progress on our website: ${websiteUrl}. Thank you.`;
+}
+
+function buildStatusUpdateSms(
+  trackingId: string,
+  statusLabel: string,
+  publicUpdateMessage: string,
+  websiteUrl: string
+): string {
+  const snippet = sanitizeSmsSnippet(publicUpdateMessage, 220);
+  if (snippet) {
+    return `ABCMA UPDATE: Your enquiry ${trackingId} is now ${statusLabel}. Update: ${snippet}. Track your enquiry at ${websiteUrl}. Thank you.`;
+  }
+  return `ABCMA UPDATE: Your enquiry ${trackingId} is now ${statusLabel}. Track your enquiry at ${websiteUrl}. Thank you.`;
+}
+
+async function dispatchMnotifySms(params: {
+  apiKey: string;
+  recipientPhone: string;
+  message: string;
+}): Promise<{
+  ok: boolean;
+  providerId: string | null;
+  errorReason: string | null;
+  httpStatus?: number;
+  mnotifyCode?: string;
+}> {
+  try {
+    const endpointUrl = `${MNOTIFY_QUICK_SMS_ENDPOINT}?key=${encodeURIComponent(params.apiKey)}`;
+    const mnotifyRes = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        recipient: [params.recipientPhone],
+        sender: SENDER_ID,
+        message: params.message,
+        is_schedule: false,
+        schedule_date: '',
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+
+    const rawResponseText = await mnotifyRes.text();
+    let mnotifyJson: Record<string, unknown> | null = null;
+    try {
+      mnotifyJson = rawResponseText
+        ? (JSON.parse(rawResponseText) as Record<string, unknown>)
+        : null;
+    } catch {
+      mnotifyJson = null;
+    }
+
+    const acceptedByMnotify =
+      mnotifyRes.ok &&
+      mnotifyJson?.status === 'success' &&
+      String(mnotifyJson?.code ?? '') === '2000';
+
+    if (!acceptedByMnotify) {
+      const upstreamDetail =
+        typeof mnotifyJson?.message === 'string' && mnotifyJson.message.trim()
+          ? mnotifyJson.message.trim()
+          : rawResponseText.trim()
+            ? rawResponseText.trim()
+            : `mNotify rejected SMS (HTTP ${mnotifyRes.status})`;
+
+      return {
+        ok: false,
+        providerId: null,
+        errorReason: scrubSecrets(upstreamDetail, params.apiKey),
+        httpStatus: mnotifyRes.status,
+        mnotifyCode: mnotifyJson?.code !== undefined ? String(mnotifyJson.code) : undefined,
+      };
+    }
+
+    const summaryObj = (mnotifyJson?.summary || {}) as Record<string, unknown>;
+    const providerId = typeof summaryObj._id === 'string' && summaryObj._id ? summaryObj._id : null;
+
+    return {
+      ok: true,
+      providerId,
+      errorReason: null,
+      httpStatus: mnotifyRes.status,
+      mnotifyCode: '2000',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      providerId: null,
+      errorReason: scrubSecrets(
+        err instanceof Error ? err.message : 'Network error calling mNotify gateway.',
+        params.apiKey
+      ),
+    };
+  }
+}
+
+async function authorizeAdminCaller(
+  req: Request,
+  adminClient: any
+): Promise<{
+  authorized: boolean;
+  statusCode: number;
+  adminId?: string;
+  error?: string;
+}> {
+  const authHeader = req.headers.get('authorization') || req.headers.get('Authorization') || '';
+  if (!authHeader.toLowerCase().startsWith('bearer ')) {
+    return { authorized: false, statusCode: 401, error: 'Administrator authentication required.' };
+  }
+
+  const jwt = authHeader.slice(7).trim();
+  if (!jwt) {
+    return { authorized: false, statusCode: 401, error: 'Missing bearer token.' };
+  }
+
+  const { data: userData, error: userErr } = await adminClient.auth.getUser(jwt);
+  if (userErr || !userData?.user?.id) {
+    return { authorized: false, statusCode: 401, error: 'Invalid or expired administrator session.' };
+  }
+
+  const userId = userData.user.id;
+  const { data: profile, error: profileErr } = await adminClient
+    .from('admin_profiles')
+    .select('id, is_active, role:admin_roles(slug)')
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (profileErr || !profile || !profile.is_active) {
+    return { authorized: false, statusCode: 403, error: 'Active administrator profile required.' };
+  }
+
+  const roleObj = Array.isArray(profile.role) ? profile.role[0] : profile.role;
+  const roleSlug = roleObj?.slug;
+  if (roleSlug !== 'super_admin' && roleSlug !== 'content_admin') {
+    return {
+      authorized: false,
+      statusCode: 403,
+      error: 'Insufficient privileges to send enquiry SMS updates.',
+    };
+  }
+
+  return { authorized: true, statusCode: 200, adminId: profile.id };
+}
+
+async function recordSmsLogSafely(
+  adminClient: any,
+  entry: {
+    enquiry_id: string;
+    update_id?: string | null;
+    notification_type: 'acknowledgement' | 'status_update' | 'retry';
+    idempotency_key: string;
+    recipient_phone: string;
+    message_body: string;
+    status: 'pending' | 'processing' | 'sent' | 'failed';
+    provider_id?: string | null;
+    error_message?: string | null;
+    triggered_by?: string | null;
+    attempts?: number;
+    sent_at?: string | null;
+  }
+): Promise<string | null> {
+  try {
+    const { data, error } = await adminClient
+      .from('enquiry_sms_logs')
+      .upsert(entry, { onConflict: 'idempotency_key' })
+      .select('id')
+      .maybeSingle();
+
+    if (error) {
+      return null;
+    }
+    return data?.id || null;
+  } catch {
+    return null;
+  }
+}
+
 Deno.serve(async (req: Request) => {
   const origin = req.headers.get('origin');
   const corsHeaders = buildCorsHeaders(origin);
 
-  // Enforce strict CORS when an Origin header is supplied by browsers
   if (origin && !isAllowedOrigin(origin)) {
-    return new Response(
-      JSON.stringify({ ok: false, error: 'Origin not permitted.' }),
-      {
-        status: 403,
-        headers: {
-          'Content-Type': 'application/json',
-          Vary: 'Origin',
-        },
-      }
-    );
+    return new Response(JSON.stringify({ ok: false, error: 'Origin not permitted.' }), {
+      status: 403,
+      headers: {
+        'Content-Type': 'application/json',
+        Vary: 'Origin',
+      },
+    });
   }
 
   if (req.method === 'OPTIONS') {
@@ -212,6 +413,15 @@ Deno.serve(async (req: Request) => {
     return jsonResponse(400, { ok: false, error: 'Invalid JSON request body.' }, corsHeaders);
   }
 
+  const actionType =
+    typeof payload.type === 'string' && payload.type.trim()
+      ? payload.type.trim().toLowerCase()
+      : 'acknowledgement';
+
+  if (!['acknowledgement', 'status_update', 'retry'].includes(actionType)) {
+    return jsonResponse(400, { ok: false, error: 'Unsupported SMS notification type.' }, corsHeaders);
+  }
+
   const rawContactId =
     typeof payload.contactId === 'string'
       ? payload.contactId.trim()
@@ -219,19 +429,484 @@ Deno.serve(async (req: Request) => {
         ? payload.contact_id.trim()
         : '';
 
-  if (!UUID_REGEX.test(rawContactId)) {
-    return jsonResponse(400, { ok: false, error: 'Invalid contact record ID.' }, corsHeaders);
-  }
+  const rawUpdateId =
+    typeof payload.updateId === 'string'
+      ? payload.updateId.trim()
+      : typeof payload.update_id === 'string'
+        ? payload.update_id.trim()
+        : '';
 
-  // Service-role client strictly on server; browser recipient/message params are never trusted
+  const rawSmsLogId =
+    typeof payload.smsLogId === 'string'
+      ? payload.smsLogId.trim()
+      : typeof payload.sms_log_id === 'string'
+        ? payload.sms_log_id.trim()
+        : '';
+
+  const trackUrl = resolveSafeTrackUrl(payload.websiteUrl, origin);
+
   const adminClient = createClient(supabaseUrl, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  // 1. Fetch contact record strictly from database
+  // =========================================================================
+  // MODE A: ADMIN STATUS UPDATE SMS (ADMIN JWT REQUIRED — PUBLIC UPDATES ONLY)
+  // =========================================================================
+  if (actionType === 'status_update') {
+    const authCheck = await authorizeAdminCaller(req, adminClient);
+    if (!authCheck.authorized) {
+      return jsonResponse(
+        authCheck.statusCode,
+        { ok: false, error: authCheck.error },
+        corsHeaders
+      );
+    }
+
+    if (!UUID_REGEX.test(rawContactId) || !UUID_REGEX.test(rawUpdateId)) {
+      return jsonResponse(
+        400,
+        { ok: false, error: 'Valid contactId and updateId are required.' },
+        corsHeaders
+      );
+    }
+
+    const { data: contactRow, error: contactErr } = await adminClient
+      .from('contact_messages')
+      .select('id, tracking_id, ticket_reference, phone_number, normalized_phone, inquiry_status')
+      .eq('id', rawContactId)
+      .maybeSingle();
+
+    if (contactErr || !contactRow) {
+      return jsonResponse(404, { ok: false, error: 'Enquiry record not found.' }, corsHeaders);
+    }
+
+    // Fetch strictly from enquiry_public_updates (NEVER enquiry_internal_notes)
+    const { data: publicUpdate, error: updateErr } = await adminClient
+      .from('enquiry_public_updates')
+      .select('id, enquiry_id, status_at_update, message, created_at')
+      .eq('id', rawUpdateId)
+      .eq('enquiry_id', rawContactId)
+      .maybeSingle();
+
+    if (updateErr || !publicUpdate) {
+      return jsonResponse(
+        404,
+        { ok: false, error: 'Public enquiry update record not found.' },
+        corsHeaders
+      );
+    }
+
+    const trackingId = contactRow.tracking_id || contactRow.ticket_reference;
+    const phoneCheck = normalizeGhanaPhoneForMnotify(
+      contactRow.normalized_phone || contactRow.phone_number || ''
+    );
+    const idempotencyKey = `status_update:${rawContactId}:${rawUpdateId}`;
+
+    // Deduplicate against enquiry_sms_logs
+    const { data: existingLog } = await adminClient
+      .from('enquiry_sms_logs')
+      .select('id, status, sent_at')
+      .eq('idempotency_key', idempotencyKey)
+      .maybeSingle();
+
+    if (existingLog?.status === 'sent') {
+      return jsonResponse(
+        200,
+        {
+          ok: true,
+          alreadySent: true,
+          smsStatus: 'sent',
+          smsLogId: existingLog.id,
+          sentAt: existingLog.sent_at,
+          message: 'Status update SMS was already dispatched for this update.',
+        },
+        corsHeaders
+      );
+    }
+
+    if (existingLog?.status === 'processing') {
+      return jsonResponse(
+        409,
+        { ok: false, smsStatus: 'processing', error: 'Status update SMS is already in progress.' },
+        corsHeaders
+      );
+    }
+
+    const smsBody = buildStatusUpdateSms(
+      trackingId,
+      publicUpdate.status_at_update || contactRow.inquiry_status,
+      publicUpdate.message || '',
+      trackUrl
+    );
+
+    if (!phoneCheck.valid || !phoneCheck.normalized) {
+      const logId = await recordSmsLogSafely(adminClient, {
+        enquiry_id: rawContactId,
+        update_id: rawUpdateId,
+        notification_type: 'status_update',
+        idempotency_key: idempotencyKey,
+        recipient_phone: contactRow.phone_number || '',
+        message_body: smsBody,
+        status: 'failed',
+        error_message: phoneCheck.error || 'Invalid Ghanaian mobile number.',
+        triggered_by: authCheck.adminId || null,
+        attempts: 1,
+      });
+
+      return jsonResponse(
+        200,
+        {
+          ok: false,
+          smsStatus: 'failed',
+          smsLogId: logId,
+          error: phoneCheck.error || 'Invalid recipient phone number.',
+        },
+        corsHeaders
+      );
+    }
+
+    const normalizedPhone = phoneCheck.normalized;
+
+    if (!mnotifyApiKey) {
+      const missingKeyErr = 'MNOTIFY_API_KEY secret is not configured on the server.';
+      const logId = await recordSmsLogSafely(adminClient, {
+        enquiry_id: rawContactId,
+        update_id: rawUpdateId,
+        notification_type: 'status_update',
+        idempotency_key: idempotencyKey,
+        recipient_phone: normalizedPhone,
+        message_body: smsBody,
+        status: 'failed',
+        error_message: missingKeyErr,
+        triggered_by: authCheck.adminId || null,
+        attempts: 1,
+      });
+
+      return jsonResponse(
+        200,
+        { ok: false, smsStatus: 'failed', smsLogId: logId, error: 'SMS gateway is not configured.' },
+        corsHeaders
+      );
+    }
+
+    const processingLogId = await recordSmsLogSafely(adminClient, {
+      enquiry_id: rawContactId,
+      update_id: rawUpdateId,
+      notification_type: 'status_update',
+      idempotency_key: idempotencyKey,
+      recipient_phone: normalizedPhone,
+      message_body: smsBody,
+      status: 'processing',
+      triggered_by: authCheck.adminId || null,
+      attempts: 1,
+    });
+
+    const result = await dispatchMnotifySms({
+      apiKey: mnotifyApiKey,
+      recipientPhone: normalizedPhone,
+      message: smsBody,
+    });
+
+    const sentAt = result.ok ? new Date().toISOString() : null;
+
+    await recordSmsLogSafely(adminClient, {
+      enquiry_id: rawContactId,
+      update_id: rawUpdateId,
+      notification_type: 'status_update',
+      idempotency_key: idempotencyKey,
+      recipient_phone: normalizedPhone,
+      message_body: smsBody,
+      status: result.ok ? 'sent' : 'failed',
+      provider_id: result.providerId,
+      error_message: result.errorReason,
+      triggered_by: authCheck.adminId || null,
+      attempts: 1,
+      sent_at: sentAt,
+    });
+
+    if (!result.ok) {
+      console.error('[send-contact-sms] Status update SMS failed:', {
+        contactId: rawContactId,
+        updateId: rawUpdateId,
+        maskedPhone: maskPhone(normalizedPhone),
+        reason: result.errorReason,
+      });
+
+      return jsonResponse(
+        200,
+        {
+          ok: false,
+          smsStatus: 'failed',
+          smsLogId: processingLogId,
+          error: 'Status update saved, but SMS notification could not be delivered.',
+        },
+        corsHeaders
+      );
+    }
+
+    return jsonResponse(
+      200,
+      {
+        ok: true,
+        smsStatus: 'sent',
+        smsLogId: processingLogId,
+        sentAt,
+        message: 'Status update SMS sent successfully.',
+      },
+      corsHeaders
+    );
+  }
+
+  // =========================================================================
+  // MODE B: ADMIN SMS RETRY (ADMIN JWT REQUIRED — NO DUPLICATE SENDS)
+  // =========================================================================
+  if (actionType === 'retry') {
+    const authCheck = await authorizeAdminCaller(req, adminClient);
+    if (!authCheck.authorized) {
+      return jsonResponse(
+        authCheck.statusCode,
+        { ok: false, error: authCheck.error },
+        corsHeaders
+      );
+    }
+
+    if (!mnotifyApiKey) {
+      return jsonResponse(
+        200,
+        { ok: false, smsStatus: 'failed', error: 'SMS gateway is not configured.' },
+        corsHeaders
+      );
+    }
+
+    // B1: Retry specific failed enquiry_sms_logs row
+    if (UUID_REGEX.test(rawSmsLogId)) {
+      const { data: claimedLogRows, error: claimLogErr } = await adminClient.rpc(
+        'claim_retry_sms_log',
+        { p_sms_log_id: rawSmsLogId }
+      );
+
+      if (claimLogErr) {
+        return jsonResponse(
+          500,
+          { ok: false, smsStatus: 'failed', error: 'Unable to claim SMS retry job.' },
+          corsHeaders
+        );
+      }
+
+      if (!Array.isArray(claimedLogRows) || claimedLogRows.length === 0) {
+        return jsonResponse(
+          409,
+          { ok: false, error: 'SMS log is already sent, processing, or not found.' },
+          corsHeaders
+        );
+      }
+
+      const logRow = claimedLogRows[0];
+      const { data: contactRow } = await adminClient
+        .from('contact_messages')
+        .select('id, tracking_id, ticket_reference, phone_number, normalized_phone, inquiry_status')
+        .eq('id', logRow.enquiry_id)
+        .maybeSingle();
+
+      if (!contactRow) {
+        return jsonResponse(404, { ok: false, error: 'Enquiry record not found.' }, corsHeaders);
+      }
+
+      const trackingId = contactRow.tracking_id || contactRow.ticket_reference;
+      const phoneCheck = normalizeGhanaPhoneForMnotify(
+        contactRow.normalized_phone || contactRow.phone_number || logRow.recipient_phone
+      );
+
+      if (!phoneCheck.valid || !phoneCheck.normalized) {
+        await adminClient
+          .from('enquiry_sms_logs')
+          .update({
+            status: 'failed',
+            error_message: phoneCheck.error || 'Invalid Ghanaian mobile number.',
+          })
+          .eq('id', rawSmsLogId);
+
+        return jsonResponse(
+          200,
+          { ok: false, smsStatus: 'failed', error: phoneCheck.error || 'Invalid phone number.' },
+          corsHeaders
+        );
+      }
+
+      const normalizedPhone = phoneCheck.normalized;
+
+      // Always reconstruct trusted server-side SMS body from database records
+      let smsMessage = buildAcknowledgementSms(trackingId, trackUrl);
+      if (logRow.update_id) {
+        const { data: pubUpd } = await adminClient
+          .from('enquiry_public_updates')
+          .select('status_at_update, message')
+          .eq('id', logRow.update_id)
+          .eq('enquiry_id', contactRow.id)
+          .maybeSingle();
+
+        if (pubUpd) {
+          smsMessage = buildStatusUpdateSms(
+            trackingId,
+            pubUpd.status_at_update || contactRow.inquiry_status,
+            pubUpd.message || '',
+            trackUrl
+          );
+        }
+      }
+
+      const result = await dispatchMnotifySms({
+        apiKey: mnotifyApiKey,
+        recipientPhone: normalizedPhone,
+        message: smsMessage,
+      });
+
+      const sentAt = result.ok ? new Date().toISOString() : null;
+
+      await adminClient
+        .from('enquiry_sms_logs')
+        .update({
+          status: result.ok ? 'sent' : 'failed',
+          recipient_phone: normalizedPhone,
+          message_body: smsMessage,
+          provider_id: result.providerId,
+          error_message: result.errorReason,
+          sent_at: sentAt,
+          triggered_by: authCheck.adminId || null,
+        })
+        .eq('id', rawSmsLogId);
+
+      if (logRow.notification_type === 'acknowledgement') {
+        await adminClient
+          .from('contact_messages')
+          .update({
+            sms_status: result.ok ? 'sent' : 'failed',
+            sms_sent_at: sentAt,
+            sms_error: result.errorReason,
+            sms_provider_id: result.providerId,
+            normalized_phone: normalizedPhone,
+          })
+          .eq('id', contactRow.id);
+      }
+
+      return jsonResponse(
+        200,
+        {
+          ok: result.ok,
+          smsStatus: result.ok ? 'sent' : 'failed',
+          smsLogId: rawSmsLogId,
+          sentAt,
+          message: result.ok
+            ? 'SMS retry delivered successfully.'
+            : 'SMS retry attempt failed. See delivery log for details.',
+        },
+        corsHeaders
+      );
+    }
+
+    // B2: Retry failed initial acknowledgement SMS by contactId
+    if (!UUID_REGEX.test(rawContactId)) {
+      return jsonResponse(400, { ok: false, error: 'Valid contactId or smsLogId is required.' }, corsHeaders);
+    }
+
+    const { data: claimedRows, error: claimErr } = await adminClient.rpc(
+      'claim_retry_contact_sms',
+      { p_contact_id: rawContactId }
+    );
+
+    if (claimErr) {
+      return jsonResponse(
+        500,
+        { ok: false, smsStatus: 'failed', error: 'Unable to claim enquiry SMS retry.' },
+        corsHeaders
+      );
+    }
+
+    if (!Array.isArray(claimedRows) || claimedRows.length === 0) {
+      return jsonResponse(
+        409,
+        { ok: false, error: 'Enquiry acknowledgement SMS is already sent or currently processing.' },
+        corsHeaders
+      );
+    }
+
+    const contactRow = claimedRows[0];
+    const trackingId = contactRow.tracking_id;
+    const phoneCheck = normalizeGhanaPhoneForMnotify(
+      contactRow.normalized_phone || contactRow.phone_number || ''
+    );
+
+    if (!phoneCheck.valid || !phoneCheck.normalized) {
+      const errMsg = phoneCheck.error || 'Invalid Ghanaian mobile number.';
+      await adminClient
+        .from('contact_messages')
+        .update({ sms_status: 'failed', sms_error: errMsg })
+        .eq('id', rawContactId);
+
+      return jsonResponse(200, { ok: false, smsStatus: 'failed', error: errMsg }, corsHeaders);
+    }
+
+    const normalizedPhone = phoneCheck.normalized;
+    const smsMessage = buildAcknowledgementSms(trackingId, trackUrl);
+    const result = await dispatchMnotifySms({
+      apiKey: mnotifyApiKey,
+      recipientPhone: normalizedPhone,
+      message: smsMessage,
+    });
+
+    const sentAt = result.ok ? new Date().toISOString() : null;
+
+    await adminClient
+      .from('contact_messages')
+      .update({
+        sms_status: result.ok ? 'sent' : 'failed',
+        sms_sent_at: sentAt,
+        sms_error: result.errorReason,
+        sms_provider_id: result.providerId,
+        normalized_phone: normalizedPhone,
+      })
+      .eq('id', rawContactId)
+      .eq('sms_status', 'processing');
+
+    await recordSmsLogSafely(adminClient, {
+      enquiry_id: rawContactId,
+      notification_type: 'retry',
+      idempotency_key: `retry:ack:${rawContactId}:${contactRow.sms_attempts}`,
+      recipient_phone: normalizedPhone,
+      message_body: smsMessage,
+      status: result.ok ? 'sent' : 'failed',
+      provider_id: result.providerId,
+      error_message: result.errorReason,
+      triggered_by: authCheck.adminId || null,
+      attempts: contactRow.sms_attempts || 1,
+      sent_at: sentAt,
+    });
+
+    return jsonResponse(
+      200,
+      {
+        ok: result.ok,
+        smsStatus: result.ok ? 'sent' : 'failed',
+        sentAt,
+        trackingId,
+        message: result.ok
+          ? 'Acknowledgement SMS retry sent successfully.'
+          : 'Acknowledgement SMS retry failed.',
+      },
+      corsHeaders
+    );
+  }
+
+  // =========================================================================
+  // MODE C: PUBLIC INITIAL ACKNOWLEDGEMENT SMS (ON NEW ENQUIRY SUBMISSION)
+  // =========================================================================
+  if (!UUID_REGEX.test(rawContactId)) {
+    return jsonResponse(400, { ok: false, error: 'Invalid contact record ID.' }, corsHeaders);
+  }
+
   const { data: contactRow, error: fetchError } = await adminClient
     .from('contact_messages')
-    .select('id, ticket_reference, full_name, phone_number, sms_status, sms_sent_at, created_at')
+    .select('id, ticket_reference, tracking_id, full_name, phone_number, sms_status, sms_sent_at, created_at')
     .eq('id', rawContactId)
     .maybeSingle();
 
@@ -248,7 +923,8 @@ Deno.serve(async (req: Request) => {
     return jsonResponse(404, { ok: false, error: 'Contact enquiry record not found.' }, corsHeaders);
   }
 
-  // 2. Idempotency checks BEFORE claiming
+  const trackingId = contactRow.tracking_id || contactRow.ticket_reference;
+
   if (contactRow.sms_status === 'sent') {
     return jsonResponse(
       200,
@@ -256,6 +932,7 @@ Deno.serve(async (req: Request) => {
         ok: true,
         alreadySent: true,
         smsStatus: 'sent',
+        trackingId,
         sentAt: contactRow.sms_sent_at,
         message: 'Confirmation SMS was already sent for this enquiry.',
       },
@@ -269,6 +946,7 @@ Deno.serve(async (req: Request) => {
       {
         ok: false,
         smsStatus: 'processing',
+        trackingId,
         error: 'Confirmation SMS is currently being processed.',
       },
       corsHeaders
@@ -281,13 +959,13 @@ Deno.serve(async (req: Request) => {
       {
         ok: false,
         smsStatus: 'failed',
+        trackingId,
         error: 'Confirmation SMS could not be delivered.',
       },
       corsHeaders
     );
   }
 
-  // Prevent replay on stale historical pending records
   const createdMs = new Date(contactRow.created_at).getTime();
   if (!Number.isNaN(createdMs) && Date.now() - createdMs > MAX_RECORD_AGE_MS) {
     await adminClient
@@ -301,18 +979,17 @@ Deno.serve(async (req: Request) => {
 
     return jsonResponse(
       400,
-      { ok: false, smsStatus: 'failed', error: 'Enquiry SMS window expired.' },
+      { ok: false, smsStatus: 'failed', trackingId, error: 'Enquiry SMS window expired.' },
       corsHeaders
     );
   }
 
-  // 3. Validate visitor name & Ghanaian mobile number from DB record
-  const visitorName = sanitizeVisitorName(contactRow.full_name || '');
   const phoneCheck = normalizeGhanaPhoneForMnotify(contactRow.phone_number || '');
+  const cleanName = sanitizeSmsSnippet(contactRow.full_name || '', 60);
 
-  if (visitorName.length < 2 || !phoneCheck.valid || !phoneCheck.normalized) {
+  if (cleanName.length < 2 || !phoneCheck.valid || !phoneCheck.normalized) {
     const validationErr =
-      visitorName.length < 2
+      cleanName.length < 2
         ? 'Invalid visitor name on enquiry record.'
         : phoneCheck.error || 'Invalid Ghanaian mobile number.';
 
@@ -325,21 +1002,15 @@ Deno.serve(async (req: Request) => {
       .eq('id', rawContactId)
       .eq('sms_status', 'pending');
 
-    console.warn('[send-contact-sms] Validation rejected:', {
-      contactId: rawContactId,
-      reason: validationErr,
-    });
-
     return jsonResponse(
       200,
-      { ok: false, smsStatus: 'failed', error: validationErr },
+      { ok: false, smsStatus: 'failed', trackingId, error: validationErr },
       corsHeaders
     );
   }
 
   const normalizedPhone = phoneCheck.normalized;
 
-  // 4. Server-side SMS rate limit check before claiming/sending
   const ipHash = await sha256Hex(getClientIp(req));
   const phoneHash = await sha256Hex(normalizedPhone);
 
@@ -366,20 +1037,13 @@ Deno.serve(async (req: Request) => {
       .eq('id', rawContactId)
       .eq('sms_status', 'pending');
 
-    console.warn('[send-contact-sms] Rate limited:', {
-      contactId: rawContactId,
-      maskedPhone: maskPhone(normalizedPhone),
-      reason: rateData.reason,
-    });
-
     return jsonResponse(
       429,
-      { ok: false, smsStatus: 'failed', error: rateMsg },
+      { ok: false, smsStatus: 'failed', trackingId, error: rateMsg },
       corsHeaders
     );
   }
 
-  // 5. Atomically claim pending -> processing to guarantee zero duplicate SMS sends
   const { data: claimedRows, error: claimError } = await adminClient.rpc(
     'claim_contact_sms',
     { p_contact_id: rawContactId }
@@ -389,13 +1053,12 @@ Deno.serve(async (req: Request) => {
     console.error('[send-contact-sms] Atomic claim error:', { contactId: rawContactId });
     return jsonResponse(
       500,
-      { ok: false, smsStatus: 'failed', error: 'Unable to lock SMS delivery job.' },
+      { ok: false, smsStatus: 'failed', trackingId, error: 'Unable to lock SMS delivery job.' },
       corsHeaders
     );
   }
 
   if (!Array.isArray(claimedRows) || claimedRows.length === 0) {
-    // Another concurrent invocation claimed this record first
     const { data: latest } = await adminClient
       .from('contact_messages')
       .select('sms_status, sms_sent_at')
@@ -405,7 +1068,7 @@ Deno.serve(async (req: Request) => {
     if (latest?.sms_status === 'sent') {
       return jsonResponse(
         200,
-        { ok: true, alreadySent: true, smsStatus: 'sent', sentAt: latest.sms_sent_at },
+        { ok: true, alreadySent: true, smsStatus: 'sent', trackingId, sentAt: latest.sms_sent_at },
         corsHeaders
       );
     }
@@ -415,11 +1078,16 @@ Deno.serve(async (req: Request) => {
       {
         ok: false,
         smsStatus: latest?.sms_status || 'processing',
+        trackingId,
         error: 'Duplicate SMS request ignored.',
       },
       corsHeaders
     );
   }
+
+  const claimedTrackingId = claimedRows[0]?.tracking_id || trackingId;
+  const smsMessage = buildAcknowledgementSms(claimedTrackingId, trackUrl);
+  const ackKey = `ack:${rawContactId}`;
 
   if (!mnotifyApiKey) {
     const missingKeyErr = 'MNOTIFY_API_KEY secret is not configured on the server.';
@@ -433,141 +1101,15 @@ Deno.serve(async (req: Request) => {
       .eq('id', rawContactId)
       .eq('sms_status', 'processing');
 
-    console.error('[send-contact-sms] Missing MNOTIFY_API_KEY secret.');
-    return jsonResponse(
-      200,
-      { ok: false, smsStatus: 'failed', error: 'SMS gateway is not configured.' },
-      corsHeaders
-    );
-  }
-
-  // 6. Construct required personalized message and invoke mNotify API
-  const smsMessage = `Dear ${visitorName}, thank you for contacting Ablekuma Municipal Assembly (ABCMA). Your enquiry has been successfully received. Our team will attend to it as soon as possible. Thank you.`;
-
-  try {
-    const endpointUrl = `${MNOTIFY_QUICK_SMS_ENDPOINT}?key=${encodeURIComponent(mnotifyApiKey)}`;
-    const mnotifyRes = await fetch(endpointUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({
-        recipient: [normalizedPhone],
-        sender: SENDER_ID,
-        message: smsMessage,
-        is_schedule: false,
-        schedule_date: '',
-      }),
-      signal: AbortSignal.timeout(12000),
-    });
-
-    const rawResponseText = await mnotifyRes.text();
-    let mnotifyJson: Record<string, unknown> | null = null;
-    try {
-      mnotifyJson = rawResponseText ? (JSON.parse(rawResponseText) as Record<string, unknown>) : null;
-    } catch {
-      mnotifyJson = null;
-    }
-
-    const acceptedByMnotify =
-      mnotifyRes.ok &&
-      mnotifyJson?.status === 'success' &&
-      String(mnotifyJson?.code ?? '') === '2000';
-
-    if (!acceptedByMnotify) {
-      const upstreamDetail =
-        typeof mnotifyJson?.message === 'string' && mnotifyJson.message.trim()
-          ? mnotifyJson.message.trim()
-          : rawResponseText.trim()
-            ? rawResponseText.trim()
-            : `mNotify rejected SMS (HTTP ${mnotifyRes.status})`;
-
-      const upstreamReason = scrubSecrets(upstreamDetail, mnotifyApiKey);
-
-      await adminClient
-        .from('contact_messages')
-        .update({
-          sms_status: 'failed',
-          sms_error: upstreamReason,
-          normalized_phone: normalizedPhone,
-        })
-        .eq('id', rawContactId)
-        .eq('sms_status', 'processing');
-
-      console.error('[send-contact-sms] mNotify API error:', {
-        contactId: rawContactId,
-        maskedPhone: maskPhone(normalizedPhone),
-        httpStatus: mnotifyRes.status,
-        status: mnotifyJson?.status ? String(mnotifyJson.status) : undefined,
-        code: mnotifyJson?.code !== undefined ? String(mnotifyJson.code) : undefined,
-        reason: upstreamReason,
-      });
-
-      return jsonResponse(
-        200,
-        {
-          ok: false,
-          smsStatus: 'failed',
-          error: 'SMS confirmation could not be delivered.',
-        },
-        corsHeaders
-      );
-    }
-
-    const sentAt = new Date().toISOString();
-    const summaryObj = (mnotifyJson?.summary || {}) as Record<string, unknown>;
-    const providerId = typeof summaryObj._id === 'string' ? summaryObj._id : '';
-
-    await adminClient
-      .from('contact_messages')
-      .update({
-        sms_status: 'sent',
-        sms_sent_at: sentAt,
-        sms_error: null,
-        normalized_phone: normalizedPhone,
-        sms_provider_id: providerId || null,
-      })
-      .eq('id', rawContactId)
-      .eq('sms_status', 'processing');
-
-    console.info('[send-contact-sms] Confirmation SMS accepted:', {
-      contactId: rawContactId,
-      maskedPhone: maskPhone(normalizedPhone),
-      ticket: contactRow.ticket_reference,
-      providerId: providerId || undefined,
-    });
-
-    return jsonResponse(
-      200,
-      {
-        ok: true,
-        smsStatus: 'sent',
-        sentAt,
-        message: 'Confirmation SMS sent successfully.',
-      },
-      corsHeaders
-    );
-  } catch (err) {
-    const safeErr = scrubSecrets(
-      err instanceof Error ? err.message : 'Network error calling mNotify gateway.',
-      mnotifyApiKey
-    );
-
-    await adminClient
-      .from('contact_messages')
-      .update({
-        sms_status: 'failed',
-        sms_error: safeErr,
-        normalized_phone: normalizedPhone,
-      })
-      .eq('id', rawContactId)
-      .eq('sms_status', 'processing');
-
-    console.error('[send-contact-sms] Upstream request exception:', {
-      contactId: rawContactId,
-      maskedPhone: maskPhone(normalizedPhone),
-      reason: safeErr,
+    await recordSmsLogSafely(adminClient, {
+      enquiry_id: rawContactId,
+      notification_type: 'acknowledgement',
+      idempotency_key: ackKey,
+      recipient_phone: normalizedPhone,
+      message_body: smsMessage,
+      status: 'failed',
+      error_message: missingKeyErr,
+      attempts: 1,
     });
 
     return jsonResponse(
@@ -575,9 +1117,94 @@ Deno.serve(async (req: Request) => {
       {
         ok: false,
         smsStatus: 'failed',
+        trackingId: claimedTrackingId,
+        error: 'SMS gateway is not configured.',
+      },
+      corsHeaders
+    );
+  }
+
+  await recordSmsLogSafely(adminClient, {
+    enquiry_id: rawContactId,
+    notification_type: 'acknowledgement',
+    idempotency_key: ackKey,
+    recipient_phone: normalizedPhone,
+    message_body: smsMessage,
+    status: 'processing',
+    attempts: 1,
+  });
+
+  const result = await dispatchMnotifySms({
+    apiKey: mnotifyApiKey,
+    recipientPhone: normalizedPhone,
+    message: smsMessage,
+  });
+
+  const sentAt = result.ok ? new Date().toISOString() : null;
+
+  await adminClient
+    .from('contact_messages')
+    .update({
+      sms_status: result.ok ? 'sent' : 'failed',
+      sms_sent_at: sentAt,
+      sms_error: result.errorReason,
+      normalized_phone: normalizedPhone,
+      sms_provider_id: result.providerId,
+    })
+    .eq('id', rawContactId)
+    .eq('sms_status', 'processing');
+
+  await recordSmsLogSafely(adminClient, {
+    enquiry_id: rawContactId,
+    notification_type: 'acknowledgement',
+    idempotency_key: ackKey,
+    recipient_phone: normalizedPhone,
+    message_body: smsMessage,
+    status: result.ok ? 'sent' : 'failed',
+    provider_id: result.providerId,
+    error_message: result.errorReason,
+    attempts: 1,
+    sent_at: sentAt,
+  });
+
+  if (!result.ok) {
+    console.error('[send-contact-sms] Acknowledgement SMS failed:', {
+      contactId: rawContactId,
+      trackingId: claimedTrackingId,
+      maskedPhone: maskPhone(normalizedPhone),
+      httpStatus: result.httpStatus,
+      code: result.mnotifyCode,
+      reason: result.errorReason,
+    });
+
+    return jsonResponse(
+      200,
+      {
+        ok: false,
+        smsStatus: 'failed',
+        trackingId: claimedTrackingId,
         error: 'SMS confirmation could not be delivered.',
       },
       corsHeaders
     );
   }
+
+  console.info('[send-contact-sms] Acknowledgement SMS accepted:', {
+    contactId: rawContactId,
+    trackingId: claimedTrackingId,
+    maskedPhone: maskPhone(normalizedPhone),
+    providerId: result.providerId || undefined,
+  });
+
+  return jsonResponse(
+    200,
+    {
+      ok: true,
+      smsStatus: 'sent',
+      trackingId: claimedTrackingId,
+      sentAt,
+      message: 'Confirmation SMS sent successfully.',
+    },
+    corsHeaders
+  );
 });

@@ -759,3 +759,11 @@ export function maskPhoneNumber(phone: string): string {
   return `${cleaned.slice(0, 3)}****${cleaned.slice(-3)}`;
 }
 
+export function normalizeEnquiryTrackingId(raw: string): string {
+  return (raw || '').replace(/\s+/g, '').trim().toUpperCase();
+}
+
+export function isValidEnquiryTrackingId(raw: string): boolean {
+  const normalized = normalizeEnquiryTrackingId(raw);
+  return /^ABCMA-\d{4}-[A-Z0-9]{6}$/.test(normalized);
+}

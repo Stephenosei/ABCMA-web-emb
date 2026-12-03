@@ -19,6 +19,7 @@ import { ProjectDossierPage } from './components/ProjectDossierPage';
 import { NewsPage } from './components/NewsPage';
 import { GalleryPage } from './components/GalleryPage';
 import { DynamicCmsPage } from './components/DynamicCmsPage';
+import { TrackEnquiryPage } from './components/TrackEnquiryPage';
 
 import { ServiceApplicationModal } from './components/ServiceApplicationModal';
 import { CitizenReportModal } from './components/CitizenReportModal';
@@ -100,6 +101,7 @@ function AppRouterAndPortal() {
   const [activeCmsSlug, setActiveCmsSlug] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string>('proj-1');
   const [selectedNewsId, setSelectedNewsId] = useState<string | null>(null);
+  const [selectedEnquiryTrackingId, setSelectedEnquiryTrackingId] = useState<string>('');
 
   // Interactive citizen portal states
   const [bills, setBills] = useState<BillRecord[]>(INITIAL_BILLS);
@@ -194,6 +196,17 @@ function AppRouterAndPortal() {
         return;
       }
 
+      if (currentPath === '/track' || currentPath === '/track/') {
+        const params = new URLSearchParams(window.location.search);
+        const queryId = params.get('id');
+        if (queryId) {
+          setSelectedEnquiryTrackingId(queryId.trim().toUpperCase());
+        }
+        setActiveCmsSlug(null);
+        setActiveSection('track-enquiry');
+        return;
+      }
+
       if (currentPath.startsWith('/page/')) {
         const slug = currentPath.slice('/page/'.length).replace(/\/+$/, '');
         setActiveCmsSlug(slug);
@@ -208,6 +221,8 @@ function AppRouterAndPortal() {
           const id = hash.replace('project-dossier-', '');
           setSelectedProjectId(id);
           setActiveSection('project-dossier');
+        } else if (hash === 'track' || hash === 'track-enquiry') {
+          setActiveSection('track-enquiry');
         } else {
           setActiveSection(hash);
         }
@@ -301,7 +316,25 @@ function AppRouterAndPortal() {
     setTrackModalOpen(true);
   };
 
+  const handleOpenTrackEnquiryPage = (trackingId?: string) => {
+    if (trackingId) {
+      setSelectedEnquiryTrackingId(trackingId.trim().toUpperCase());
+    }
+    setActiveCmsSlug(null);
+    const nextPath = trackingId
+      ? `/track?id=${encodeURIComponent(trackingId.trim().toUpperCase())}`
+      : '/track';
+    window.history.pushState({}, '', nextPath);
+    setPathname('/track');
+    setActiveSection('track-enquiry');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   const handleNavigate = (pageId: string) => {
+    if (pageId === 'track-enquiry' || pageId === 'track') {
+      handleOpenTrackEnquiryPage();
+      return;
+    }
     if (pageId === 'news') {
       setSelectedNewsId(null);
     }
@@ -538,7 +571,16 @@ function AppRouterAndPortal() {
             onOpenReportModal={() => setReportModalOpen(true)}
             onOpenMemoModal={handleOpenMemoModal}
             onOpenTrackModal={handleOpenTrackModal}
+            onOpenTrackEnquiry={handleOpenTrackEnquiryPage}
             onSelectDepartment={handleOpenDepartmentDetail}
+          />
+        )}
+
+        {activeSection === 'track-enquiry' && (
+          <TrackEnquiryPage
+            initialTrackingId={selectedEnquiryTrackingId}
+            onNavigateHome={() => handleNavigate('home')}
+            onNavigateContact={() => handleNavigate('assembly')}
           />
         )}
 
@@ -612,6 +654,7 @@ function AppRouterAndPortal() {
         issues={issues}
         onOpenPaymentGateway={handleOpenPaymentGateway}
         onViewReceipt={handleViewExistingReceipt}
+        onOpenTrackEnquiry={handleOpenTrackEnquiryPage}
       />
 
       <DepartmentDetailModal

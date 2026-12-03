@@ -162,6 +162,14 @@ export const Footer: React.FC<FooterProps> = ({
               </li>
               <li>
                 <button
+                  onClick={() => onNavigate('track-enquiry')}
+                  className="hover:text-emerald-400 transition-colors cursor-pointer font-semibold text-emerald-300"
+                >
+                  Track Official Contact Enquiry (SMS ID)
+                </button>
+              </li>
+              <li>
+                <button
                   onClick={() => onNavigate('news')}
                   className="hover:text-emerald-400 transition-colors cursor-pointer"
                 >

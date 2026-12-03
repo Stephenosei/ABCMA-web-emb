@@ -24,7 +24,9 @@ import {
   HeartHandshake,
   Briefcase,
   Loader2,
-  AlertCircle
+  AlertCircle,
+  Copy,
+  Check
 } from 'lucide-react';
 import { AssemblyMember, TownHallMeeting, CitizenIssue, MunicipalDepartment } from '../types';
 import { useCms } from '../context/CmsContext';
@@ -46,6 +48,7 @@ interface TheAssemblySectionProps {
   onOpenReportModal: () => void;
   onOpenMemoModal: (meeting: TownHallMeeting) => void;
   onOpenTrackModal: (code: string) => void;
+  onOpenTrackEnquiry?: (trackingId?: string) => void;
   onSelectDepartment?: (department: MunicipalDepartment) => void;
   isStandalonePage?: boolean;
   onNavigateHome?: () => void;
@@ -111,12 +114,14 @@ export const TheAssemblySection: React.FC<TheAssemblySectionProps> = ({
   onOpenReportModal,
   onOpenMemoModal,
   onOpenTrackModal,
+  onOpenTrackEnquiry,
   onSelectDepartment,
   isStandalonePage = false,
   onNavigateHome,
   onReadLeadershipAddress,
 }) => {
   const { settings, departments, events } = useCms();
+  const [trackingCopied, setTrackingCopied] = useState(false);
   const [activeTab, setActiveTab] = useState<
     'leadership' | 'members' | 'townhalls' | 'incidents' | 'departments' | 'contact'
   >('leadership');
@@ -287,6 +292,7 @@ export const TheAssemblySection: React.FC<TheAssemblySectionProps> = ({
 
       const savedRecord = (rpcData && typeof rpcData === 'object' ? rpcData : null) as {
         id?: string;
+        tracking_id?: string;
         ticket_reference?: string;
       } | null;
 
@@ -308,9 +314,10 @@ export const TheAssemblySection: React.FC<TheAssemblySectionProps> = ({
       }
 
       const savedContactId = savedRecord.id;
-      const savedTicket =
+      let savedTrackingId =
+        savedRecord.tracking_id ||
         savedRecord.ticket_reference ||
-        `ABCMA-INQ-${new Date().getFullYear()}-${savedContactId.slice(0, 6).toUpperCase()}`;
+        `ABCMA-${new Date().getFullYear()}-${savedContactId.slice(0, 6).toUpperCase()}`;
 
       lastSubmissionRef.current = {
         signature: submissionSig,
@@ -323,13 +330,22 @@ export const TheAssemblySection: React.FC<TheAssemblySectionProps> = ({
       setContactSubject(cleanSubject);
       setContactMessage(cleanMessage);
 
-      // Step 2: Only after successful DB save, invoke Edge Function with ONLY contactId
+      // Step 2: Only after successful DB save, invoke Edge Function with contactId & site origin
       let smsConfirmed = false;
       try {
+        const websiteUrl =
+          typeof window !== 'undefined' && window.location?.origin
+            ? window.location.origin
+            : '';
+
         const { data: fnData, error: fnError } = await supabase.functions.invoke(
           'send-contact-sms',
           {
-            body: { contactId: savedContactId },
+            body: {
+              contactId: savedContactId,
+              type: 'acknowledgement',
+              websiteUrl,
+            },
           }
         );
 
@@ -348,7 +364,12 @@ export const TheAssemblySection: React.FC<TheAssemblySectionProps> = ({
           ok?: boolean;
           smsStatus?: string;
           alreadySent?: boolean;
+          trackingId?: string;
         } | null;
+
+        if (fnPayload?.trackingId) {
+          savedTrackingId = fnPayload.trackingId;
+        }
 
         smsConfirmed = Boolean(
           !fnError &&
@@ -360,7 +381,7 @@ export const TheAssemblySection: React.FC<TheAssemblySectionProps> = ({
       }
 
       // Enquiry IS saved regardless of SMS gateway status
-      setContactSubmittedRef(savedTicket);
+      setContactSubmittedRef(savedTrackingId);
       setContactSmsStatus(smsConfirmed ? 'sent' : 'failed');
     } catch (err) {
       setContactError(
@@ -384,6 +405,7 @@ export const TheAssemblySection: React.FC<TheAssemblySectionProps> = ({
     setContactSubmittedRef(null);
     setContactSmsStatus(null);
     setContactError(null);
+    setTrackingCopied(false);
   };
 
   const getStatusBadge = (status: CitizenIssue['status']) => {
@@ -541,29 +563,69 @@ export const TheAssemblySection: React.FC<TheAssemblySectionProps> = ({
               </h4>
               {contactSmsStatus === 'sent' ? (
                 <p className="text-xs sm:text-sm text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 leading-relaxed font-medium">
-                  Your enquiry has been received. An SMS confirmation has been sent to your phone.
+                  Your official enquiry has been received. Your Tracking ID has been sent via SMS to{' '}
+                  <span className="font-mono font-bold">{contactPhone}</span>.
                 </p>
               ) : (
                 <p className="text-xs sm:text-sm text-amber-950 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 leading-relaxed font-medium">
-                  Your enquiry has been received successfully, but we could not send your SMS confirmation. Please try again later.
+                  Your enquiry has been received successfully and saved with your Tracking ID below, but SMS delivery could not be completed at this moment. Please save your Tracking ID to check updates online.
                 </p>
               )}
               <p className="text-xs text-slate-600 leading-relaxed">
-                Routed to <strong>{contactUnit}</strong>. A Client Service Officer will reach out on{' '}
-                <strong className="font-mono">{contactPhone}</strong>
-                {contactEmail ? ` or ${contactEmail}` : ''} within 1 business day.
+                Routed to <strong>{contactUnit}</strong>. Use your Tracking ID and mobile number{' '}
+                <strong className="font-mono">{contactPhone}</strong> anytime to check progress.
               </p>
             </div>
-            <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 text-xs font-mono text-slate-700">
-              Reference Ticket: <strong className="text-slate-950">{contactSubmittedRef}</strong>
+            <div className="bg-slate-900 text-white border border-slate-800 rounded-xl px-4 py-3.5 space-y-2">
+              <div className="text-[10px] uppercase tracking-widest text-emerald-400 font-semibold">
+                Official Enquiry Tracking ID
+              </div>
+              <div className="flex items-center justify-center gap-2.5">
+                <strong className="text-lg font-mono tracking-wider text-white">
+                  {contactSubmittedRef}
+                </strong>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(contactSubmittedRef);
+                    setTrackingCopied(true);
+                    setTimeout(() => setTrackingCopied(false), 2000);
+                  }}
+                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                >
+                  {trackingCopied ? (
+                    <>
+                      <Check className="w-3 h-3 text-emerald-400" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={handleResetContactForm}
-              className="px-5 py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold rounded-xl transition-colors cursor-pointer"
-            >
-              Send Another Inquiry
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              {onOpenTrackEnquiry && (
+                <button
+                  type="button"
+                  onClick={() => onOpenTrackEnquiry(contactSubmittedRef)}
+                  className="px-5 py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold rounded-xl transition-colors cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  <span>Check Enquiry Progress</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleResetContactForm}
+                className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-xl transition-colors cursor-pointer"
+              >
+                Send Another Inquiry
+              </button>
+            </div>
           </div>
         ) : (
           <form onSubmit={handleContactSubmit} className="space-y-4">

@@ -93,6 +93,14 @@ export const Header: React.FC<HeaderProps> = ({
               {settings.working_hours}
             </span>
             <span aria-hidden="true" className="text-slate-600">|</span>
+            <button
+              type="button"
+              onClick={() => setActiveSection('track-enquiry')}
+              className="font-semibold text-amber-300 hover:text-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Track Enquiry
+            </button>
+            <span aria-hidden="true" className="text-slate-600">|</span>
             <a
               href={adminHref}
               onClick={(e) => {
